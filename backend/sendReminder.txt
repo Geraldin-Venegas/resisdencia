@@ -1,0 +1,362 @@
+// sendReminder.js
+require('dotenv').config();
+const express = require("express");
+const cors = require("cors");
+const nodemailer = require("nodemailer");
+const admin = require("firebase-admin");
+const path = require("path");
+const cron = require("node-cron");
+
+// Inicializa Firebase Admin SDK
+// EXPORTA la key JSON como variable de entorno o coloca el path en GOOGLE_APPLICATION_CREDENTIALS
+// Ejemplo .env:
+//   FIREBASE_SERVICE_ACCOUNT=./service-account.json
+//   SMTP_HOST=smtp.example.com
+//   SMTP_PORT=587
+//   SMTP_USER=usuario_smtp
+//   SMTP_PASS=pass_smtp
+//   FROM_NAME="D-Conta & Fiscal"
+//   FROM_EMAIL=no-reply@tudominio.com
+
+// 🧪 MODO PRUEBA: fuerza una fecha simulada
+const TEST_DATE = process.env.TEST_DATE || null; 
+
+
+const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT || "./service-account.json";
+admin.initializeApp({
+  credential: admin.credential.cert(require(serviceAccountPath)),
+});
+const db = admin.firestore();
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+// configurar transport nodemailer con .env
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST,
+  port: Number(process.env.SMTP_PORT || 587),
+  secure: process.env.SMTP_SECURE === "true", // true para 465
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS
+  }
+});
+
+// helper plantilla
+function applyTemplate(text = "", vars = {}) {
+  let out = text || "";
+  Object.keys(vars).forEach(k => {
+    const re = new RegExp(`{{\\s*${k}\\s*}}`, "gi");
+    out = out.replace(re, vars[k] ?? "");
+  });
+  return out;
+}
+
+// endpoint principal
+app.post("/api/send-reminder", async (req, res) => {
+  try {
+    const body = req.body;
+    /**
+     * body puede contener:
+     * - tipoEnvio: "recordatorio" | "aviso" | "confirmacion" | "test"
+     * - remitenteId o remitenteEmail
+     * - plantillaId (opcional): si no se pasa, backend intentará inferir por tipoEnvio
+     * - pago: { clienteEmail, clienteNombre, monto, fechaVencimiento, fechaPago, numeroFactura, descripcion, id }
+     */
+
+    const { tipoEnvio, remitenteId, remitenteEmail, plantillaId, pago } = body;
+    if (!remitenteId && !remitenteEmail) return res.status(400).json({ success: false, message: "Falta remitenteId o remitenteEmail" });
+
+    // 1) validar remitente admin
+    let remitenteQuery;
+    if (remitenteId) {
+      const uDoc = await db.collection("usuarios").doc(remitenteId).get();
+      if (!uDoc.exists) return res.status(403).json({ success: false, message: "Remitente no encontrado" });
+      const u = uDoc.data();
+      if (u.role !== "admin" || !u.activo) return res.status(403).json({ success: false, message: "No autorizado. Remitente no es admin activo." });
+      remitenteQuery = { id: uDoc.id, ...u };
+    } else {
+      const q = db.collection("usuarios").where("correo", "==", remitenteEmail).limit(1);
+      const snap = await q.get();
+      if (snap.empty) return res.status(403).json({ success: false, message: "Remitente no encontrado por correo" });
+      const uDoc = snap.docs[0];
+      const u = uDoc.data();
+      if (u.role !== "admin" || !u.activo) return res.status(403).json({ success: false, message: "No autorizado. Remitente no es admin activo." });
+      remitenteQuery = { id: uDoc.id, ...u };
+    }
+
+    // 2) determinar plantilla
+    let plantilla = null;
+    if (plantillaId) {
+      const tdoc = await db.collection("plantillasCorreo").doc(plantillaId).get();
+      if (tdoc.exists) plantilla = { id: tdoc.id, ...tdoc.data() };
+    } else {
+      // buscar por tipoEnvio
+      const q = db.collection("plantillasCorreo").where("tipo", "==", tipoEnvio).limit(1);
+      const snap = await q.get();
+      if (!snap.empty) plantilla = { id: snap.docs[0].id, ...snap.docs[0].data() };
+    }
+    if (!plantilla) {
+      return res.status(404).json({ success: false, message: "No se encontró plantilla para enviar." });
+    }
+
+    // 3) preparar variables
+    const clienteEmail = pago?.clienteEmail;
+    const clienteNombre = pago?.clienteNombre || pago?.cliente || "";
+    const vars = {
+      nombreDelCliente: clienteNombre,
+      cantidad: pago?.monto ? `$${Number(pago.monto).toFixed(2)}` : "",
+      fechaDeVencimiento: pago?.fechaVencimiento || "",
+      numeroDeFactura: pago?.numeroFactura || pago?.numeroFactura || "",
+      descripcion: pago?.descripcion || "",
+      paidDate: pago?.fechaPago || "",
+      nombreDeEmpresa: remitenteQuery.nombreUsuario || remitenteQuery.nombre || process.env.FROM_NAME || "Empresa"
+    };
+
+    // 4) generar asunto y cuerpo
+    const subject = applyTemplate(plantilla.asunto || plantilla.subject || `Notificación - ${plantilla.nombre || tipoEnvio}`, vars);
+    const bodyHtml = applyTemplate(plantilla.cuerpo || plantilla.body || "", vars);
+    const mailOptions = {
+      from: `"${process.env.FROM_NAME || (remitenteQuery.nombreUsuario || remitenteQuery.nombre)}" <${process.env.FROM_EMAIL || (remitenteQuery.correo || remitenteQuery.email)}>`,
+      to: clienteEmail,
+      subject,
+      html: `<div style="font-family: Arial, sans-serif; white-space: pre-wrap;">${bodyHtml}</div>`,
+      text: (bodyHtml || "").replace(/<\/?[^>]+(>|$)/g, "") // simple plain text fallback
+    };
+
+    // 5) enviar por nodemailer
+    const info = await transporter.sendMail(mailOptions);
+
+    // 6) guardar historial
+    await db.collection("historialCorreos").add({
+      remitenteId: remitenteQuery.id,
+      remitenteEmail: remitenteQuery.correo || remitenteQuery.email,
+      clienteEmail: clienteEmail,
+      clienteNombre: clienteNombre,
+      plantillaId: plantilla.id,
+      plantillaNombre: plantilla.nombre || "",
+      tipo: tipoEnvio || plantilla.tipo || "auto",
+      asunto: subject,
+      cuerpo: bodyHtml,
+      mensajeNodemailer: info,
+      pagoId: pago?.id || null,
+      creadoEn: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    return res.json({ success: true, message: "Correo enviado", info });
+  } catch (err) {
+    console.error("send-reminder error:", err);
+    return res.status(500).json({ success: false, message: "Error interno", error: err.message });
+  }
+});
+
+// 🕗 Ejecutar todos los días a las 8:00 AM
+cron.schedule("0 8 * * *", async () => {
+  console.log("[CRON] Verificando pagos para envío automático:", new Date().toLocaleString());
+
+  try {
+    //const hoy = new Date(); /// este es el original
+    const hoy = TEST_DATE ? new Date(TEST_DATE) : new Date(); // pruebaaaas
+
+    hoy.setHours(0, 0, 0, 0);
+
+    // 1️⃣ Cargar admin activo
+    const qAdmin = await db.collection("usuarios")
+      .where("role", "==", "admin")
+      .where("activo", "==", true)
+      .limit(1)
+      .get();
+
+    if (qAdmin.empty) {
+      console.warn("[CRON] No se encontró administrador activo, cancelando.");
+      return;
+    }
+
+    const adminDoc = qAdmin.docs[0];
+    const adminData = { id: adminDoc.id, ...adminDoc.data() };
+
+    // 2️⃣ Cargar plantillas activas
+    const plantSnap = await db.collection("plantillasCorreo").get();
+    const plantillas = plantSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+    // 3️⃣ Revisar todos los pagos
+    const pagosSnap = await db.collection("pagos").get();
+    const pagos = pagosSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+    for (const pago of pagos) {
+      if (!pago.clienteEmail || !pago.fechaVencimiento) continue;
+
+      const fechaVenc = new Date(pago.fechaVencimiento);
+      fechaVenc.setHours(0, 0, 0, 0);
+
+      const diffDiasVenc = Math.round((fechaVenc - hoy) / (1000 * 60 * 60 * 24));
+      const diffDiasDespues = Math.round((hoy - fechaVenc) / (1000 * 60 * 60 * 24));
+
+      // 🟢 Recordatorio: 3 días antes
+      if (diffDiasVenc === 3) {
+        const plantilla = plantillas.find(p => p.tipo === "recordatorio" && p.activa);
+        if (plantilla) {
+          await enviarCorreoAutomatico("recordatorio", adminData, plantilla, pago);
+        }
+      }
+
+      // 🟠 Aviso: 2 días después
+      if (diffDiasDespues === 1) {
+        const plantilla = plantillas.find(p => p.tipo === "aviso" && p.activa);
+        if (plantilla) {
+          await enviarCorreoAutomatico("aviso", adminData, plantilla, pago);
+        }
+      }
+
+      // 🔵 Confirmación: mismo día del pago
+      if (pago.fechaPago) {
+        const fechaPago = new Date(pago.fechaPago);
+        fechaPago.setHours(0, 0, 0, 0);
+        if (fechaPago.getTime() === hoy.getTime()) {
+          const plantilla = plantillas.find(p => p.tipo === "confirmacion" && p.activa);
+          if (plantilla) {
+            await enviarCorreoAutomatico("confirmacion", adminData, plantilla, pago);
+          }
+        }
+      }
+    }
+
+    console.log("[CRON] Envío automático completado.");
+  } catch (err) {
+    console.error("[CRON] Error en envío automático:", err);
+  }
+});
+
+
+async function enviarCorreoAutomatico(tipoEnvio, admin, plantilla, pago) {
+  try {
+    const payload = {
+      tipoEnvio,
+      remitenteId: admin.id,
+      remitenteEmail: admin.correo,
+      plantillaId: plantilla.id,
+      pago
+    };
+
+    // Reutiliza tu endpoint interno
+    const res = await fetch("http://localhost:4001/api/send-reminder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+
+    const json = await res.json();
+    if (res.ok && json.success) {
+      console.log(`✅ [${tipoEnvio.toUpperCase()}] Enviado a ${pago.clienteEmail}`);
+    } else {
+      console.warn(`⚠️ [${tipoEnvio}] Error:`, json.message);
+    }
+  } catch (error) {
+    console.error(`❌ Error enviando ${tipoEnvio}:`, error);
+  }
+}
+//-------------------------------------
+/// PRUEBAS
+
+// 🧪 Forzar ejecución manual para pruebas
+/*
+if (process.env.FORCE_RUN === "true") {
+  (async () => {
+    console.log("[MANUAL TEST] Ejecutando verificación automática...");
+    await runCronJob();
+  })();
+}
+
+async function runCronJob() {
+  console.log("[CRON] Verificando pagos para envío automático:", new Date().toLocaleString());
+  try {
+    const hoy = TEST_DATE ? new Date(TEST_DATE) : new Date();
+    hoy.setHours(0, 0, 0, 0);
+    // (… aquí va TODO el contenido de tu bloque cron)
+    // 🕗 Ejecutar todos los días a las 8:00 AM
+    cron.schedule("0 8 * * *", runCronJob);
+      console.log("[CRON] Verificando pagos para envío automático:", new Date().toLocaleString());
+
+      try {
+        //const hoy = new Date(); /// este es el original
+        const hoy = TEST_DATE ? new Date(TEST_DATE) : new Date(); // pruebaaaas
+
+        hoy.setHours(0, 0, 0, 0);
+
+        // 1️⃣ Cargar admin activo
+        const qAdmin = await db.collection("usuarios")
+          .where("role", "==", "admin")
+          .where("activo", "==", true)
+          .limit(1)
+          .get();
+
+        if (qAdmin.empty) {
+          console.warn("[CRON] No se encontró administrador activo, cancelando.");
+          return;
+        }
+
+        const adminDoc = qAdmin.docs[0];
+        const adminData = { id: adminDoc.id, ...adminDoc.data() };
+
+        // 2️⃣ Cargar plantillas activas
+        const plantSnap = await db.collection("plantillasCorreo").get();
+        const plantillas = plantSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+        // 3️⃣ Revisar todos los pagos
+        const pagosSnap = await db.collection("pagos").get();
+        const pagos = pagosSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+        for (const pago of pagos) {
+          if (!pago.clienteEmail || !pago.fechaVencimiento) continue;
+
+          const fechaVenc = new Date(pago.fechaVencimiento);
+          fechaVenc.setHours(0, 0, 0, 0);
+
+          const diffDiasVenc = Math.round((fechaVenc - hoy) / (1000 * 60 * 60 * 24));
+          const diffDiasDespues = Math.round((hoy - fechaVenc) / (1000 * 60 * 60 * 24));
+
+          // 🟢 Recordatorio: 3 días antes
+          if (diffDiasVenc === 3) {
+            const plantilla = plantillas.find(p => p.tipo === "recordatorio" && p.activa);
+            if (plantilla) {
+              await enviarCorreoAutomatico("recordatorio", adminData, plantilla, pago);
+            }
+          }
+
+          // 🟠 Aviso: 2 días después
+          if (diffDiasDespues === 1) {
+            const plantilla = plantillas.find(p => p.tipo === "aviso" && p.activa);
+            if (plantilla) {
+              await enviarCorreoAutomatico("aviso", adminData, plantilla, pago);
+            }
+          }
+
+          // 🔵 Confirmación: mismo día del pago
+          if (pago.fechaPago) {
+            const fechaPago = new Date(pago.fechaPago);
+            fechaPago.setHours(0, 0, 0, 0);
+            if (fechaPago.getTime() === hoy.getTime()) {
+              const plantilla = plantillas.find(p => p.tipo === "confirmacion" && p.activa);
+              if (plantilla) {
+                await enviarCorreoAutomatico("confirmacion", adminData, plantilla, pago);
+              }
+            }
+          }
+        }
+
+        console.log("[CRON] Envío automático completado.");
+      } catch (err) {
+        console.error("[CRON] Error en envío automático:", err);
+      }
+    });
+  } catch (err) {
+    console.error("[CRON] Error en envío automático:", err);
+  }
+}
+*/
+
+
+// puerto
+const PORT = process.env.PORT || 4001;
+app.listen(PORT, () => console.log(`sendReminder API listening on ${PORT}`));

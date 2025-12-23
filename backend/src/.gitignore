@@ -1,0 +1,17 @@
+# Dependencias
+node_modules/
+
+# Archivos de log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Variables de entorno
+.env
+
+# Clave privada de Firebase (⚠️ muy importante)
+firebase-key.json
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
